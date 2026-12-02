@@ -67,7 +67,9 @@ aside{border-left:1px solid var(--line);overflow-y:auto;padding-bottom:env(safe-
 {
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const ENDPOINTS = ['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+// Open Charge Map API key (free from openchargemap.org → My Profile → My Apps). Leave '' to use OpenStreetMap only.
+const OCM_KEY = '';
+const ENDPOINTS = ['https://overpass.private.coffee/api/interpreter','https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
 
 const map = L.map('map', {zoomControl:true}).setView([-33.8688, 151.2093], 12);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
@@ -114,11 +116,48 @@ async function overpass(lat, lon, r){
       const ctl = new AbortController(); const to = setTimeout(()=>ctl.abort(), 30000);
       const res = await fetch(url, {method:'POST', body:'data='+encodeURIComponent(q), headers:{'Content-Type':'application/x-www-form-urlencoded'}, signal:ctl.signal});
       clearTimeout(to);
-      if (!res.ok) throw new Error('HTTP '+res.status);
-      return (await res.json()).elements || [];
+      if (!res.ok) throw new Error('OSM HTTP '+res.status);
+      return ((await res.json()).elements || []).map(fromOSM).filter(Boolean);
     }catch(e){ lastErr = e; }
   }
   throw lastErr;
+}
+
+function fromOSM(e){
+  const pos = e.type === 'node' ? [e.lat, e.lon] : e.center ? [e.center.lat, e.center.lon] : null;
+  if (!pos) return null;
+  const t = e.tags || {};
+  return {id:'osm/'+e.type+'/'+e.id, pos, name:t.name||t.operator||t.brand||'EV charger',
+    operator:t.operator||'', plugs:sockets(t), bays:t.capacity||'', hours:t.opening_hours||'',
+    access:t.access && t.access!=='yes' ? t.access : '', desc:t.description||'', cost:t.charge||'', fee:feeStatus(t)};
+}
+
+// Open Charge Map: free if the listed cost says free / $0 and doesn't mention a price
+function ocmFee(cost){
+  const c = (cost||'').trim();
+  if (!c) return 'unknown';
+  const priced = /\$\s*0*[1-9]|\$\s*0?\.\d*[1-9]|\d\s*c\b|cents?|\/\s*kwh|per\s*(kwh|hour|hr|min)/i.test(c);
+  if (!priced && (/\bfree\b|no charge|complimentary|no cost/i.test(c) || /^\$?\s*0([.,]0+)?$/.test(c))) return 'free';
+  return 'paid';
+}
+
+async function ocm(lat, lon, r){
+  const u = 'https://api.openchargemap.io/v3/poi?output=json&compact=false&verbose=false&maxresults=500&distanceunit=km'
+    + `&latitude=${lat}&longitude=${lon}&distance=${r/1000}&key=${encodeURIComponent(OCM_KEY)}`;
+  const ctl = new AbortController(); const to = setTimeout(()=>ctl.abort(), 20000);
+  const res = await fetch(u, {signal:ctl.signal}); clearTimeout(to);
+  if (!res.ok) throw new Error('OCM HTTP '+res.status);
+  const data = await res.json();
+  return data.map(p => {
+    const a = p.AddressInfo || {};
+    if (a.Latitude == null) return null;
+    const op = p.OperatorInfo && p.OperatorInfo.Title && !/unknown/i.test(p.OperatorInfo.Title) ? p.OperatorInfo.Title : '';
+    const plugs = (p.Connections||[]).map(c => ((c.ConnectionType&&c.ConnectionType.Title)||'Plug').replace(/\s*\(.*\)$/,'')
+      + (c.Quantity>1 ? ' ×'+c.Quantity : '') + (c.PowerKW ? ' '+c.PowerKW+' kW' : ''));
+    return {id:'ocm/'+p.ID, pos:[a.Latitude, a.Longitude], name:a.Title||op||'EV charger', operator:op,
+      plugs:[...new Set(plugs)], bays:p.NumberOfPoints||'', hours:'', access:(p.UsageType&&p.UsageType.Title)||'',
+      desc:[a.AddressLine1, a.Town].filter(Boolean).join(', '), cost:p.UsageCost||'', fee:ocmFee(p.UsageCost)};
+  }).filter(Boolean);
 }
 
 async function search(lat, lon){
@@ -130,18 +169,15 @@ async function search(lat, lon){
   $('here').style.display = 'none'; movedAfterSearch = false;
   $('status').textContent = 'Searching for chargers…'; $('list').innerHTML = '';
   layer.clearLayers();
-  try{
-    const els = await overpass(lat, lon, r);
-    all = els.map(e => {
-      const pos = e.type === 'node' ? [e.lat, e.lon] : e.center ? [e.center.lat, e.center.lon] : null;
-      if (!pos) return null;
-      const t = e.tags || {};
-      return {id:e.type+'/'+e.id, pos, t, fee:feeStatus(t), d:dist(center, pos)};
-    }).filter(Boolean).sort((a,b)=>a.d-b.d);
-    render();
-  }catch(e){
-    $('status').textContent = 'Couldn’t reach the charger database right now. Try again in a minute.';
+  let items = null, errs = [];
+  if (OCM_KEY){ try{ items = await ocm(lat, lon, r); }catch(e){ errs.push(e.message); } }
+  if (!items){ try{ items = await overpass(lat, lon, r); }catch(e){ errs.push(e.message || String(e)); } }
+  if (!items){
+    $('status').textContent = 'Couldn’t reach the charger database right now. Try again in a minute. (' + errs.join('; ') + ')';
+    return;
   }
+  all = items.map(c => (c.d = dist(center, c.pos), c)).sort((a,b)=>a.d-b.d);
+  render();
 }
 
 function render(){
@@ -154,26 +190,24 @@ function render(){
     : `${nFree} free charger${nFree===1?'':'s'} found` + (showUnk ? ` · ${nUnk} with unknown fee` : nUnk ? ` · ${nUnk} more with unknown fee (tick the box to show)` : '');
   const markers = {};
   items.forEach(c => {
-    const t = c.t, unk = c.fee === 'unknown';
-    const name = t.name || t.operator || t.brand || 'EV charger';
-    const s = sockets(t);
+    const unk = c.fee === 'unknown', name = c.name, s = c.plugs;
     const dir = `https://www.google.com/maps/dir/?api=1&destination=${c.pos[0]},${c.pos[1]}`;
     const html = `<div class="nm">${esc(name)}</div>
       <div><span class="tag${unk?' unk':''}">${unk?'Fee unknown':'Free'}</span>${esc(fmtD(c.d))} away</div>
-      ${t.operator && t.operator!==name ? `<div>Operator: ${esc(t.operator)}</div>`:''}
+      ${c.desc ? `<div class="meta">${esc(c.desc)}</div>`:''}
+      ${c.operator && c.operator!==name ? `<div>Operator: ${esc(c.operator)}</div>`:''}
+      ${c.cost ? `<div>Cost: ${esc(c.cost)}</div>`:''}
       ${s.length ? `<div>Plugs: ${esc(s.join(', '))}</div>`:''}
-      ${t.capacity ? `<div>Bays: ${esc(t.capacity)}</div>`:''}
-      ${t.opening_hours ? `<div>Hours: ${esc(t.opening_hours)}</div>`:''}
-      ${t.access && t.access!=='yes' ? `<div>Access: ${esc(t.access)}</div>`:''}
-      ${t.description ? `<div class="meta">${esc(t.description)}</div>`:''}
+      ${c.bays ? `<div>Bays: ${esc(c.bays)}</div>`:''}
+      ${c.hours ? `<div>Hours: ${esc(c.hours)}</div>`:''}
+      ${c.access ? `<div>Access: ${esc(c.access)}</div>`:''}
       <div style="margin-top:6px"><a href="${dir}" target="_blank" rel="noopener">Directions →</a></div>`;
     markers[c.id] = L.marker(c.pos, {icon:pinIcon(unk)}).bindPopup(html).addTo(layer);
-    c.name = name; c.s = s;
   });
   $('list').innerHTML = items.map(c => `<li tabindex="0" data-id="${esc(c.id)}">
       <span class="dist">${esc(fmtD(c.d))}</span>
       <div class="nm">${esc(c.name)}</div>
-      <div class="meta"><span class="tag${c.fee==='unknown'?' unk':''}">${c.fee==='unknown'?'Fee unknown':'Free'}</span>${esc(c.s.join(', ') || (c.t.operator||''))}</div>
+      <div class="meta"><span class="tag${c.fee==='unknown'?' unk':''}">${c.fee==='unknown'?'Fee unknown':'Free'}</span>${esc(c.plugs.join(', ') || c.operator || c.desc)}</div>
     </li>`).join('');
   $('list').querySelectorAll('li').forEach(li => {
     const open = () => { const m = markers[li.dataset.id]; map.setView(m.getLatLng(), Math.max(map.getZoom(),16)); m.openPopup(); };
