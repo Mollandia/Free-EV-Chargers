@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Free EV Chargers Near Me</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#fff;--ink:#0b1a12;--muted:#5b6b62;--green:#00a862;--green-d:#007a47;--amber:#d98a00;--line:#e3ebe6;--card:#f5faf7}
+@media(prefers-color-scheme:dark){:root{--bg:#0b130e;--ink:#eaf5ee;--muted:#9fb3a7;--line:#22332a;--card:#132019}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+#app{display:flex;flex-direction:column;height:100%;height:100dvh}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0 auto 0 0;font-weight:650}
+h1 span{color:var(--green)}
+select,button{font:inherit;font-size:15px;min-height:40px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:0 12px}
+button.primary{background:var(--green);border-color:var(--green);color:#fff;font-weight:600}
+button:focus-visible,select:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+label.chk{display:flex;gap:6px;align-items:center;font-size:14px;color:var(--muted)}
+label.chk input{width:18px;height:18px;accent-color:var(--green)}
+main{flex:1;display:grid;grid-template-columns:minmax(0,1fr) 340px;min-height:0}
+#map{min-height:0}
+aside{border-left:1px solid var(--line);overflow-y:auto;padding-bottom:env(safe-area-inset-bottom)}
+#status{padding:10px 14px;font-size:14px;color:var(--muted);border-bottom:1px solid var(--line)}
+#list{list-style:none;margin:0;padding:0}
+#list li{padding:12px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+#list li:hover,#list li:focus{background:var(--card);outline:none}
+.nm{font-weight:600}
+.meta{font-size:13px;color:var(--muted)}
+.dist{float:right;font-weight:600;font-size:14px;white-space:nowrap;margin-left:8px}
+.tag{display:inline-block;font-size:12px;padding:1px 7px;border-radius:99px;background:var(--green);color:#fff;margin-right:4px}
+.tag.unk{background:var(--amber)}
+#here{position:absolute;z-index:500;left:50%;transform:translateX(-50%);top:12px;display:none;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+.mapwrap{position:relative;min-height:0;display:flex}
+.mapwrap #map{flex:1}
+.leaflet-popup-content{font-size:14px;line-height:1.4}
+.leaflet-popup-content a{color:var(--green-d);font-weight:600}
+.pin{width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:var(--green);border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4);display:grid;place-items:center}
+.pin.unk{background:var(--amber)}
+.pin b{transform:rotate(45deg);color:#fff;font-size:14px;line-height:1}
+.me{width:18px;height:18px;border-radius:50%;background:#1a73e8;border:3px solid #fff;box-shadow:0 0 0 6px rgba(26,115,232,.25)}
+@media(max-width:760px){main{grid-template-columns:1fr;grid-template-rows:minmax(0,58%) minmax(0,42%)}aside{border-left:0;border-top:1px solid var(--line)}h1{width:100%}}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+  <h1>Free <span>EV chargers</span> near me</h1>
+  <select id="radius" aria-label="Search radius">
+    <option value="2000">2 km</option>
+    <option value="5000" selected>5 km</option>
+    <option value="10000">10 km</option>
+    <option value="25000">25 km</option>
+    <option value="50000">50 km</option>
+  </select>
+  <label class="chk"><input type="checkbox" id="unk"> Include fee unknown</label>
+  <button class="primary" id="locate">Find me</button>
+</header>
+<main>
+  <div class="mapwrap"><div id="map"></div><button id="here" class="primary">Search this area</button></div>
+  <aside><div id="status">Tap “Find me” to share your location.</div><ul id="list"></ul></aside>
+</main>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ENDPOINTS = ['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+
+const map = L.map('map', {zoomControl:true}).setView([-33.8688, 151.2093], 12);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+const layer = L.layerGroup().addTo(map);
+let meMarker = null, ring = null, center = null, all = [], movedAfterSearch = false;
+
+const pinIcon = unk => L.divIcon({className:'', html:`<div class="pin${unk?' unk':''}"><b>⚡</b></div>`, iconSize:[28,28], iconAnchor:[14,28], popupAnchor:[0,-26]});
+const meIcon = L.divIcon({className:'', html:'<div class="me"></div>', iconSize:[18,18], iconAnchor:[9,9]});
+
+function dist(a, b){
+  const R=6371e3, r=x=>x*Math.PI/180, dLa=r(b[0]-a[0]), dLo=r(b[1]-a[1]);
+  const h=Math.sin(dLa/2)**2+Math.cos(r(a[0]))*Math.cos(r(b[0]))*Math.sin(dLo/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+}
+const fmtD = m => m < 1000 ? Math.round(m)+' m' : (m/1000).toFixed(m<10000?1:0)+' km';
+
+// Classify: free (fee=no / charge says free or 0), paid, or unknown
+function feeStatus(t){
+  const fee = (t.fee||'').toLowerCase(), charge = (t.charge||t['charge:conditional']||'').toLowerCase();
+  if (fee === 'no' || /\bfree\b/.test(charge) || /^\s*(aud|\$)?\s*0([.,]0+)?\s*(aud)?\s*$/.test(charge)) return 'free';
+  if (fee === 'yes' || fee === 'customers' || charge) return 'paid';
+  return 'unknown';
+}
+
+const SOCKETS = {'type2':'Type 2','type2_combo':'CCS2','chademo':'CHAdeMO','type1':'Type 1','type1_combo':'CCS1','tesla_supercharger':'Tesla','tesla_destination':'Tesla dest.','nacs':'NACS','schuko':'Schuko','as3112':'AU 3-pin','type2_cable':'Type 2 cable'};
+function sockets(t){
+  const out=[];
+  for (const k in t){
+    const m = k.match(/^socket:([a-z0-9_]+)$/);
+    if (m && t[k] !== 'no' && t[k] !== '0'){
+      const n = /^\d+$/.test(t[k]) ? ' ×'+t[k] : '';
+      const kw = t[k+':output'] ? ' '+t[k+':output'] : '';
+      out.push((SOCKETS[m[1]]||m[1])+n+kw);
+    }
+  }
+  return out;
+}
+
+async function overpass(lat, lon, r){
+  const q = `[out:json][timeout:25];(node["amenity"="charging_station"](around:${r},${lat},${lon});way["amenity"="charging_station"](around:${r},${lat},${lon}););out center tags;`;
+  let lastErr;
+  for (const url of ENDPOINTS){
+    try{
+      const ctl = new AbortController(); const to = setTimeout(()=>ctl.abort(), 30000);
+      const res = await fetch(url, {method:'POST', body:'data='+encodeURIComponent(q), headers:{'Content-Type':'application/x-www-form-urlencoded'}, signal:ctl.signal});
+      clearTimeout(to);
+      if (!res.ok) throw new Error('HTTP '+res.status);
+      return (await res.json()).elements || [];
+    }catch(e){ lastErr = e; }
+  }
+  throw lastErr;
+}
+
+async function search(lat, lon){
+  center = [lat, lon];
+  const r = +$('radius').value;
+  if (ring) map.removeLayer(ring);
+  ring = L.circle(center, {radius:r, color:'#00a862', weight:1, fillOpacity:.04}).addTo(map);
+  map.fitBounds(ring.getBounds(), {padding:[10,10]});
+  $('here').style.display = 'none'; movedAfterSearch = false;
+  $('status').textContent = 'Searching for chargers…'; $('list').innerHTML = '';
+  layer.clearLayers();
+  try{
+    const els = await overpass(lat, lon, r);
+    all = els.map(e => {
+      const pos = e.type === 'node' ? [e.lat, e.lon] : e.center ? [e.center.lat, e.center.lon] : null;
+      if (!pos) return null;
+      const t = e.tags || {};
+      return {id:e.type+'/'+e.id, pos, t, fee:feeStatus(t), d:dist(center, pos)};
+    }).filter(Boolean).sort((a,b)=>a.d-b.d);
+    render();
+  }catch(e){
+    $('status').textContent = 'Couldn’t reach the charger database right now. Try again in a minute.';
+  }
+}
+
+function render(){
+  layer.clearLayers();
+  const showUnk = $('unk').checked;
+  const items = all.filter(c => c.fee === 'free' || (showUnk && c.fee === 'unknown'));
+  const nFree = all.filter(c=>c.fee==='free').length, nUnk = all.filter(c=>c.fee==='unknown').length;
+  $('status').textContent = all.length === 0
+    ? 'No chargers mapped in this radius. Try a bigger one.'
+    : `${nFree} free charger${nFree===1?'':'s'} found` + (showUnk ? ` · ${nUnk} with unknown fee` : nUnk ? ` · ${nUnk} more with unknown fee (tick the box to show)` : '');
+  const markers = {};
+  items.forEach(c => {
+    const t = c.t, unk = c.fee === 'unknown';
+    const name = t.name || t.operator || t.brand || 'EV charger';
+    const s = sockets(t);
+    const dir = `https://www.google.com/maps/dir/?api=1&destination=${c.pos[0]},${c.pos[1]}`;
+    const html = `<div class="nm">${esc(name)}</div>
+      <div><span class="tag${unk?' unk':''}">${unk?'Fee unknown':'Free'}</span>${esc(fmtD(c.d))} away</div>
+      ${t.operator && t.operator!==name ? `<div>Operator: ${esc(t.operator)}</div>`:''}
+      ${s.length ? `<div>Plugs: ${esc(s.join(', '))}</div>`:''}
+      ${t.capacity ? `<div>Bays: ${esc(t.capacity)}</div>`:''}
+      ${t.opening_hours ? `<div>Hours: ${esc(t.opening_hours)}</div>`:''}
+      ${t.access && t.access!=='yes' ? `<div>Access: ${esc(t.access)}</div>`:''}
+      ${t.description ? `<div class="meta">${esc(t.description)}</div>`:''}
+      <div style="margin-top:6px"><a href="${dir}" target="_blank" rel="noopener">Directions →</a></div>`;
+    markers[c.id] = L.marker(c.pos, {icon:pinIcon(unk)}).bindPopup(html).addTo(layer);
+    c.name = name; c.s = s;
+  });
+  $('list').innerHTML = items.map(c => `<li tabindex="0" data-id="${esc(c.id)}">
+      <span class="dist">${esc(fmtD(c.d))}</span>
+      <div class="nm">${esc(c.name)}</div>
+      <div class="meta"><span class="tag${c.fee==='unknown'?' unk':''}">${c.fee==='unknown'?'Fee unknown':'Free'}</span>${esc(c.s.join(', ') || (c.t.operator||''))}</div>
+    </li>`).join('');
+  $('list').querySelectorAll('li').forEach(li => {
+    const open = () => { const m = markers[li.dataset.id]; map.setView(m.getLatLng(), Math.max(map.getZoom(),16)); m.openPopup(); };
+    li.addEventListener('click', open);
+    li.addEventListener('keydown', e => { if (e.key==='Enter') open(); });
+  });
+}
+
+function locate(){
+  if (!navigator.geolocation){ $('status').textContent = 'Your browser doesn’t support location.'; return; }
+  $('status').textContent = 'Getting your location…';
+  navigator.geolocation.getCurrentPosition(p => {
+    const ll = [p.coords.latitude, p.coords.longitude];
+    if (meMarker) map.removeLayer(meMarker);
+    meMarker = L.marker(ll, {icon:meIcon, zIndexOffset:1000}).bindPopup('You are here').addTo(map);
+    search(ll[0], ll[1]);
+  }, err => {
+    $('status').textContent = err.code === 1
+      ? 'Location permission was denied. Allow it in your browser settings, or pan the map and tap “Search this area”.'
+      : 'Couldn’t get your location. Pan the map and tap “Search this area”.';
+    $('here').style.display = 'block';
+  }, {enableHighAccuracy:true, timeout:15000, maximumAge:60000});
+}
+
+$('locate').addEventListener('click', locate);
+$('unk').addEventListener('change', render);
+$('radius').addEventListener('change', () => center && search(center[0], center[1]));
+$('here').addEventListener('click', () => { const c = map.getCenter(); search(c.lat, c.lng); });
+map.on('moveend', () => {
+  if (!center) return;
+  if (movedAfterSearch || dist(center, [map.getCenter().lat, map.getCenter().lng]) > +$('radius').value * 0.5) $('here').style.display = 'block';
+  movedAfterSearch = true;
+});
+setTimeout(() => { movedAfterSearch = false; }, 0);
+locate();
+}
+</script>
+</body>
+</html>
